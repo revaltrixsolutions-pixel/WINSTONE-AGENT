@@ -41,6 +41,7 @@ const defaultAllowedOrigins = [
   'http://localhost:5173',
   'http://localhost:3000',
   'https://winstone-agent.vercel.app',
+  'https://psychic-carnival-4q9j5579j7xgc74rg-5173.app.github.dev',
 ];
 
 const environmentOrigins = [
