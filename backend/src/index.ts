@@ -149,6 +149,9 @@ app.options('*', cors(corsOptions));
 app.use(
   express.json({
     limit: '1mb',
+    verify: (req, _res, buf) => {
+      (req as typeof req & { rawBody?: Buffer }).rawBody = Buffer.from(buf);
+    },
   }),
 );
 

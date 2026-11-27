@@ -7,7 +7,10 @@ import type {
 } from 'express';
 import type { ParamsDictionary } from 'express-serve-static-core';
 
-import { handleWhatsAppWebhook } from '../controllers/webhookController';
+import {
+  handleWhatsAppWebhook,
+  handleInfobipWhatsAppWebhook,
+} from '../controllers/webhookController';
 
 const router = Router();
 
@@ -164,6 +167,13 @@ const receiveWebhookHandler: RequestHandler = async (
   }
 };
 
+const receiveInfobipWebhookHandler: RequestHandler = async (
+  req,
+  res,
+): Promise<void> => {
+  await handleInfobipWhatsAppWebhook(req, res);
+};
+
 /* ==========================================================================
    ROUTES
    ========================================================================== */
@@ -179,5 +189,6 @@ const receiveWebhookHandler: RequestHandler = async (
  */
 router.get('/', verifyWebhookHandler);
 router.post('/', receiveWebhookHandler);
+router.post('/infobip', receiveInfobipWebhookHandler);
 
 export default router;

@@ -1,3 +1,4 @@
+import { createHmac, timingSafeEqual } from 'node:crypto';
 // backend/src/controllers/webhookController.ts
 
 import type { Request, Response } from 'express';
@@ -1741,5 +1742,290 @@ export async function handleWhatsAppWebhook(
       success: false,
       error: 'Unable to process incoming WhatsApp webhook event.',
     });
+  }
+}
+
+/* ==========================================================================
+   INFOBIP WEBHOOK ADAPTER
+   ========================================================================== */
+
+type InfobipInboundResult = {
+  from?: string;
+  integrationType?: string;
+  receivedAt?: string;
+  messageId?: string;
+  message?: {
+    type?: string;
+    text?: string;
+    id?: string;
+    title?: string;
+    description?: string;
+    caption?: string;
+    filename?: string;
+    latitude?: number;
+    longitude?: number;
+    name?: string;
+    address?: string;
+  };
+  contact?: {
+    name?: string;
+  };
+};
+
+type InfobipWebhookPayload = {
+  results?: InfobipInboundResult[];
+};
+
+function mapInfobipMessage(
+  result: InfobipInboundResult,
+): WhatsAppIncomingMessage | null {
+  const from = result.from?.trim();
+  const message = result.message;
+
+  // This existing patient workflow requires a real phone number.
+  // Do not mistake a WhatsApp business-scoped user ID for a phone number.
+  if (!from || !/^\+?\d{7,15}$/.test(from) || !message) {
+    return null;
+  }
+
+  const rawType = (message.type || 'UNKNOWN').toUpperCase();
+  const timestamp = result.receivedAt
+    ? String(Math.floor(new Date(result.receivedAt).getTime() / 1000))
+    : String(Math.floor(Date.now() / 1000));
+
+  if (rawType === 'TEXT') {
+    return {
+      from,
+      id: result.messageId,
+      timestamp,
+      type: 'text',
+      text: { body: message.text || '' },
+    };
+  }
+
+  if (
+    rawType === 'INTERACTIVE_BUTTON_REPLY' ||
+    rawType === 'BUTTON_REPLY'
+  ) {
+    return {
+      from,
+      id: result.messageId,
+      timestamp,
+      type: 'interactive',
+      interactive: {
+        type: 'button_reply',
+        button_reply: {
+          id: message.id,
+          title: message.title,
+        },
+      },
+    };
+  }
+
+  if (
+    rawType === 'INTERACTIVE_LIST_REPLY' ||
+    rawType === 'LIST_REPLY'
+  ) {
+    return {
+      from,
+      id: result.messageId,
+      timestamp,
+      type: 'interactive',
+      interactive: {
+        type: 'list_reply',
+        list_reply: {
+          id: message.id,
+          title: message.title,
+          description: message.description,
+        },
+      },
+    };
+  }
+
+  if (rawType === 'IMAGE') {
+    return {
+      from,
+      id: result.messageId,
+      timestamp,
+      type: 'image',
+      image: { caption: message.caption },
+    };
+  }
+
+  if (rawType === 'DOCUMENT') {
+    return {
+      from,
+      id: result.messageId,
+      timestamp,
+      type: 'document',
+      document: {
+        filename: message.filename,
+        caption: message.caption,
+      },
+    };
+  }
+
+  if (rawType === 'AUDIO' || rawType === 'VOICE') {
+    return {
+      from,
+      id: result.messageId,
+      timestamp,
+      type: 'audio',
+      audio: {},
+    };
+  }
+
+  if (rawType === 'VIDEO') {
+    return {
+      from,
+      id: result.messageId,
+      timestamp,
+      type: 'video',
+      video: { caption: message.caption },
+    };
+  }
+
+  if (rawType === 'LOCATION') {
+    return {
+      from,
+      id: result.messageId,
+      timestamp,
+      type: 'location',
+      location: {
+        latitude: message.latitude,
+        longitude: message.longitude,
+        name: message.name,
+        address: message.address,
+      },
+    };
+  }
+
+  return {
+    from,
+    id: result.messageId,
+    timestamp,
+    type: rawType.toLowerCase(),
+  };
+}
+
+/**
+ * POST /webhook/infobip
+ *
+ * Verifies Infobip's HMAC-SHA-256 signature, adapts inbound events
+ * to the existing WhatsApp webhook format, and reuses the existing
+ * patient, message storage, deduplication, and bot reply workflow.
+ */
+export async function handleInfobipWhatsAppWebhook(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  const secret = process.env.INFOBIP_WEBHOOK_SECRET?.trim();
+  const algorithm = process.env.INFOBIP_WEBHOOK_HMAC_ALGORITHM
+    ?.trim()
+    .toUpperCase();
+
+  if (!secret || algorithm !== 'HMAC_SHA_256') {
+    console.error('[Infobip Webhook Configuration Error]', {
+      hasSecret: Boolean(secret),
+      algorithmConfigured: Boolean(algorithm),
+    });
+
+    res.status(500).json({
+      success: false,
+      error: 'Infobip webhook authentication is not configured.',
+    });
+    return;
+  }
+
+  const rawBody = (req as Request & { rawBody?: Buffer }).rawBody;
+  const signature = req.get('X-Hub-Signature')?.trim();
+
+  if (!rawBody || !signature || !/^[a-f0-9]{64}$/i.test(signature)) {
+    res.status(401).json({
+      success: false,
+      error: 'Invalid webhook signature.',
+    });
+    return;
+  }
+
+  const expectedSignature = createHmac('sha256', secret)
+    .update(rawBody)
+    .digest();
+
+  const receivedSignature = Buffer.from(signature, 'hex');
+
+  if (
+    receivedSignature.length !== expectedSignature.length ||
+    !timingSafeEqual(receivedSignature, expectedSignature)
+  ) {
+    console.warn('[Infobip Webhook Rejected] Signature verification failed.');
+
+    res.status(401).json({
+      success: false,
+      error: 'Webhook authentication failed.',
+    });
+    return;
+  }
+
+  try {
+    const payload = req.body as InfobipWebhookPayload;
+    const results = Array.isArray(payload?.results) ? payload.results : [];
+
+    const messages = results
+      .filter((result) =>
+        !result.integrationType ||
+        result.integrationType.toUpperCase() === 'WHATSAPP'
+      )
+      .map(mapInfobipMessage)
+      .filter(
+        (message): message is WhatsAppIncomingMessage => message !== null,
+      );
+
+    if (!messages.length) {
+      console.info('[Infobip Webhook] No supported phone-based inbound messages.');
+      res.sendStatus(200);
+      return;
+    }
+
+    const contacts: WhatsAppContact[] = results
+      .filter((result) => result.contact?.name && result.from)
+      .map((result) => ({
+        wa_id: result.from,
+        profile: { name: result.contact?.name },
+      }));
+
+    const originalBody = req.body;
+
+    req.body = {
+      object: 'whatsapp_business_account',
+      entry: [{
+        changes: [{
+          field: 'messages',
+          value: {
+            messaging_product: 'whatsapp',
+            contacts,
+            messages,
+          },
+        }],
+      }],
+    };
+
+    try {
+      await handleWhatsAppWebhook(req, res);
+    } finally {
+      req.body = originalBody;
+    }
+  } catch (error) {
+    console.error(
+      '[Infobip Webhook Controller Error]',
+      error instanceof Error ? error.stack || error.message : error,
+    );
+
+    if (!res.headersSent) {
+      res.status(500).json({
+        success: false,
+        error: 'Unable to process incoming Infobip WhatsApp event.',
+      });
+    }
   }
 }

@@ -1,5 +1,3 @@
-// src/services/whatsappService.ts
-
 export interface SendMessageOptions {
   recipientPhone: string;
   messageText?: string;
@@ -36,33 +34,6 @@ export type WhatsAppInteractiveMessage =
       };
     };
 
-export interface WhatsAppContact {
-  input: string;
-  wa_id: string;
-}
-
-export interface WhatsAppSentMessage {
-  id: string;
-}
-
-export interface WhatsAppApiError {
-  message: string;
-  type: string;
-  code: number;
-  error_subcode?: number;
-  error_data?: {
-    details?: string;
-  };
-  fbtrace_id?: string;
-}
-
-export interface WhatsAppApiResponse {
-  messaging_product?: 'whatsapp';
-  contacts?: WhatsAppContact[];
-  messages?: WhatsAppSentMessage[];
-  error?: WhatsAppApiError;
-}
-
 export interface SentWhatsAppMessage {
   recipientPhone: string;
   messageId: string;
@@ -70,39 +41,44 @@ export interface SentWhatsAppMessage {
   simulated: boolean;
 }
 
+interface InfobipApiResponse {
+  messageId?: string;
+  to?: string;
+  messages?: Array<{
+    messageId?: string;
+    status?: { name?: string };
+  }>;
+  requestError?: {
+    serviceException?: {
+      messageId?: string;
+      text?: string;
+    };
+  };
+}
+
 export class WhatsAppApiError extends Error {
   public readonly status: number;
+  public readonly recipientPhone: string;
   public readonly metaCode?: number;
   public readonly metaType?: string;
   public readonly metaDetails?: string;
   public readonly fbTraceId?: string;
-  public readonly recipientPhone: string;
 
   constructor({
     message,
     status,
     recipientPhone,
-    metaError,
   }: {
     message: string;
     status: number;
     recipientPhone: string;
-    metaError?: WhatsAppApiError;
   }) {
     super(message);
-
     this.name = 'WhatsAppApiError';
     this.status = status;
     this.recipientPhone = recipientPhone;
-    this.metaCode = metaError?.code;
-    this.metaType = metaError?.type;
-    this.metaDetails = metaError?.error_data?.details;
-    this.fbTraceId = metaError?.fbtrace_id;
   }
 }
-
-const GRAPH_API_VERSION =
-  process.env.WHATSAPP_GRAPH_API_VERSION?.trim() || 'v22.0';
 
 const REQUEST_TIMEOUT_MS = Number(
   process.env.WHATSAPP_REQUEST_TIMEOUT_MS || 15_000,
@@ -115,7 +91,7 @@ function normalizeWhatsAppPhone(phone: string): string {
 
   if (normalized.length < 7 || normalized.length > 15) {
     throw new Error(
-      `[WhatsApp API Error]: Invalid international phone number "${phone}". Use a full E.164 number, for example 254712345678.`,
+      '[Infobip WhatsApp Error]: Invalid international phone number.',
     );
   }
 
@@ -123,56 +99,43 @@ function normalizeWhatsAppPhone(phone: string): string {
 }
 
 function getWhatsAppConfig(): {
-  token: string;
-  phoneNumberId: string;
+  apiKey: string;
+  baseUrl: string;
+  sender: string;
 } {
-  const token = process.env.WHATSAPP_ACCESS_TOKEN?.trim();
-  const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID?.trim();
+  const apiKey = process.env.INFOBIP_API_KEY?.trim();
+  const baseUrl = process.env.INFOBIP_BASE_URL?.trim().replace(/\/+$/, '');
+  const sender = process.env.INFOBIP_WHATSAPP_SENDER?.trim();
 
-  if (!token || !phoneNumberId) {
+  if (!apiKey || !baseUrl || !sender) {
     throw new Error(
-      '[WhatsApp API Configuration Error]: WHATSAPP_ACCESS_TOKEN and WHATSAPP_PHONE_NUMBER_ID must both be configured.',
+      '[Infobip Configuration Error]: INFOBIP_API_KEY, INFOBIP_BASE_URL and INFOBIP_WHATSAPP_SENDER must be configured.',
     );
   }
 
-  return {
-    token,
-    phoneNumberId,
-  };
+  return { apiKey, baseUrl, sender };
 }
 
 function isSimulationEnabled(): boolean {
   return process.env.WHATSAPP_SIMULATE === 'true';
 }
 
-function getErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
 async function parseApiResponse(
   response: Response,
-): Promise<WhatsAppApiResponse> {
+): Promise<InfobipApiResponse> {
   const rawBody = await response.text();
 
-  if (!rawBody) {
-    return {};
-  }
+  if (!rawBody) return {};
 
   try {
-    return JSON.parse(rawBody) as WhatsAppApiResponse;
+    return JSON.parse(rawBody) as InfobipApiResponse;
   } catch {
     throw new Error(
-      `[WhatsApp API Error]: Meta returned a non-JSON response (${response.status}): ${rawBody.slice(0, 500)}`,
+      `[Infobip WhatsApp Error]: Non-JSON response (${response.status}): ${rawBody.slice(0, 300)}`,
     );
   }
 }
 
-/**
- * Sends one WhatsApp free-form text message through WhatsApp Cloud API.
- *
- * Free-form messages may only be sent during the active 24-hour customer
- * service window after the customer has messaged the business.
- */
 export async function sendWhatsAppMessage({
   recipientPhone,
   messageText,
@@ -180,32 +143,29 @@ export async function sendWhatsAppMessage({
   template,
 }: SendMessageOptions): Promise<SentWhatsAppMessage> {
   if (!recipientPhone?.trim()) {
-    throw new Error(
-      '[WhatsApp API Error]: recipientPhone is required.',
-    );
+    throw new Error('[Infobip WhatsApp Error]: recipientPhone is required.');
   }
 
   if (!messageText?.trim() && !interactive && !template) {
-    throw new Error(
-      '[WhatsApp API Error]: messageText, interactive, or template content is required.',
-    );
+    throw new Error('[Infobip WhatsApp Error]: Message content is required.');
   }
 
-  if ([interactive, template].filter(Boolean).length > 1 || (messageText?.trim() && (interactive || template))) {
+  if (
+    [interactive, template].filter(Boolean).length > 1 ||
+    (messageText?.trim() && (interactive || template))
+  ) {
     throw new Error(
-      '[WhatsApp API Error]: Provide exactly one WhatsApp message content type.',
+      '[Infobip WhatsApp Error]: Provide exactly one message content type.',
     );
   }
 
   if (template && (!template.name.trim() || !template.languageCode.trim())) {
-    throw new Error(
-      '[WhatsApp API Error]: A template name and language code are required.',
-    );
+    throw new Error('[Infobip WhatsApp Error]: Template name and language are required.');
   }
 
   if (messageText && messageText.length > MAX_TEXT_MESSAGE_LENGTH) {
     throw new Error(
-      `[WhatsApp API Error]: Message exceeds the ${MAX_TEXT_MESSAGE_LENGTH}-character WhatsApp text limit. Split the response before sending.`,
+      `[Infobip WhatsApp Error]: Message exceeds ${MAX_TEXT_MESSAGE_LENGTH} characters.`,
     );
   }
 
@@ -214,10 +174,9 @@ export async function sendWhatsAppMessage({
   if (isSimulationEnabled()) {
     const messageId = `simulated_${Date.now()}`;
 
-    console.warn('[WhatsApp SIMULATION: message not sent]', {
+    console.warn('[Infobip WhatsApp SIMULATION: not sent]', {
       recipientPhone: cleanPhone,
       messageId,
-      messageLength: messageText?.length || interactive?.body.text.length || template?.bodyParameters.join('\n').length || 0,
     });
 
     return {
@@ -227,124 +186,146 @@ export async function sendWhatsAppMessage({
     };
   }
 
-  const { token, phoneNumberId } = getWhatsAppConfig();
+  const { apiKey, baseUrl, sender } = getWhatsAppConfig();
 
-  const url =
-    `https://graph.facebook.com/${GRAPH_API_VERSION}/${phoneNumberId}/messages`;
+  let endpoint: string;
+  let payload: Record<string, unknown>;
+
+  if (template) {
+    endpoint = '/whatsapp/1/message/template';
+
+    payload = {
+      messages: [{
+        from: sender,
+        to: cleanPhone,
+        content: {
+          templateName: template.name,
+          templateData: {
+            body: {
+              placeholders: template.bodyParameters,
+            },
+          },
+          language: template.languageCode,
+        },
+      }],
+    };
+  } else if (interactive?.type === 'list') {
+    endpoint = '/whatsapp/1/message/interactive/list';
+
+    payload = {
+      from: sender,
+      to: cleanPhone,
+      content: {
+        body: {
+          text: interactive.body.text,
+        },
+        action: {
+          title: interactive.action.button,
+          sections: interactive.action.sections,
+        },
+      },
+    };
+  } else if (interactive?.type === 'button') {
+    endpoint = '/whatsapp/1/message/interactive/buttons';
+
+    payload = {
+      from: sender,
+      to: cleanPhone,
+      content: {
+        body: {
+          text: interactive.body.text,
+        },
+        action: {
+          buttons: interactive.action.buttons.map((button) => ({
+            type: 'REPLY',
+            id: button.reply.id,
+            title: button.reply.title,
+          })),
+        },
+      },
+    };
+  } else {
+    endpoint = '/whatsapp/1/message/text';
+
+    payload = {
+      from: sender,
+      to: cleanPhone,
+      content: {
+        text: messageText,
+      },
+    };
+  }
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => {
-    controller.abort();
-  }, REQUEST_TIMEOUT_MS);
+  const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 
   try {
-    const response = await fetch(url, {
+    const response = await fetch(`${baseUrl}${endpoint}`, {
       method: 'POST',
       signal: controller.signal,
       headers: {
-        Authorization: `Bearer ${token}`,
+        Authorization: `App ${apiKey}`,
         'Content-Type': 'application/json',
+        Accept: 'application/json',
       },
-      body: JSON.stringify({
-        messaging_product: 'whatsapp',
-        to: cleanPhone,
-        ...(template
-          ? {
-              type: 'template',
-              template: {
-                name: template.name,
-                language: { code: template.languageCode },
-                components: template.bodyParameters.length
-                  ? [{
-                      type: 'body',
-                      parameters: template.bodyParameters.map((text) => ({
-                        type: 'text',
-                        text,
-                      })),
-                    }]
-                  : [],
-              },
-            }
-          : interactive
-          ? {
-              type: 'interactive',
-              interactive,
-            }
-          : {
-              type: 'text',
-              text: {
-                preview_url: false,
-                body: messageText,
-              },
-            }),
-      }),
+      body: JSON.stringify(payload),
     });
 
     const data = await parseApiResponse(response);
 
     if (!response.ok) {
-      console.error('[WhatsApp API call failed]', {
+      const errorText =
+        data.requestError?.serviceException?.text ||
+        `Infobip request failed with HTTP ${response.status}.`;
+
+      console.error('[Infobip WhatsApp Send Failed]', {
         recipientPhone: cleanPhone,
         status: response.status,
-        statusText: response.statusText,
-        metaError: data.error,
+        error: errorText,
       });
 
       throw new WhatsAppApiError({
-        message:
-          data.error?.message ||
-          `WhatsApp API request failed with HTTP ${response.status}.`,
+        message: errorText,
         status: response.status,
         recipientPhone: cleanPhone,
-        metaError: data.error,
       });
     }
 
-    const messageId = data.messages?.[0]?.id;
+    const messageId =
+      data.messageId ||
+      data.messages?.[0]?.messageId;
 
     if (!messageId) {
-      console.error('[WhatsApp API invalid success response]', {
-        recipientPhone: cleanPhone,
-        response: data,
-      });
-
       throw new WhatsAppApiError({
-        message:
-          'WhatsApp API returned success but did not provide a sent message ID.',
+        message: 'Infobip accepted the request but returned no message ID.',
         status: response.status,
         recipientPhone: cleanPhone,
       });
     }
 
-    const whatsappId = data.contacts?.[0]?.wa_id;
-
-    console.info('[WhatsApp API message accepted]', {
+    console.info('[Infobip WhatsApp Message Accepted]', {
       recipientPhone: cleanPhone,
-      whatsappId,
       messageId,
-      graphApiVersion: GRAPH_API_VERSION,
+      endpoint,
     });
 
     return {
       recipientPhone: cleanPhone,
-      whatsappId,
       messageId,
       simulated: false,
     };
   } catch (error) {
-    if (error instanceof WhatsAppApiError) {
-      throw error;
-    }
+    if (error instanceof WhatsAppApiError) throw error;
 
     if (error instanceof Error && error.name === 'AbortError') {
       throw new Error(
-        `[WhatsApp API Error]: Request timed out after ${REQUEST_TIMEOUT_MS}ms.`,
+        `[Infobip WhatsApp Error]: Request timed out after ${REQUEST_TIMEOUT_MS}ms.`,
       );
     }
 
-    console.error('[WhatsApp service exception]', {
+    console.error('[Infobip WhatsApp Exception]', {
       recipientPhone: cleanPhone,
-      error: getErrorMessage(error),
+      error: error instanceof Error ? error.message : error,
     });
 
     throw error;
@@ -353,23 +334,14 @@ export async function sendWhatsAppMessage({
   }
 }
 
-/**
- * Splits a long response into WhatsApp-safe text chunks.
- * Prefer splitting at a newline or space whenever possible.
- */
 export function splitWhatsAppMessage(
   messageText: string,
   maxLength = MAX_TEXT_MESSAGE_LENGTH,
 ): string[] {
   const text = messageText.trim();
 
-  if (!text) {
-    return [];
-  }
-
-  if (text.length <= maxLength) {
-    return [text];
-  }
+  if (!text) return [];
+  if (text.length <= maxLength) return [text];
 
   const chunks: string[] = [];
   let remaining = text;
@@ -389,16 +361,11 @@ export function splitWhatsAppMessage(
     remaining = remaining.slice(splitAt).trim();
   }
 
-  if (remaining) {
-    chunks.push(remaining);
-  }
+  if (remaining) chunks.push(remaining);
 
   return chunks;
 }
 
-/**
- * Sends one or more WhatsApp text messages when a bot response is long.
- */
 export async function sendWhatsAppText(
   recipientPhone: string,
   messageText: string,
@@ -406,20 +373,18 @@ export async function sendWhatsAppText(
   const chunks = splitWhatsAppMessage(messageText);
 
   if (!chunks.length) {
-    throw new Error(
-      '[WhatsApp API Error]: Cannot send an empty WhatsApp message.',
-    );
+    throw new Error('[Infobip WhatsApp Error]: Cannot send an empty message.');
   }
 
   const results: SentWhatsAppMessage[] = [];
 
   for (const chunk of chunks) {
-    const result = await sendWhatsAppMessage({
-      recipientPhone,
-      messageText: chunk,
-    });
-
-    results.push(result);
+    results.push(
+      await sendWhatsAppMessage({
+        recipientPhone,
+        messageText: chunk,
+      }),
+    );
   }
 
   return results;
